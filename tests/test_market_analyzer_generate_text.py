@@ -2590,6 +2590,19 @@ class TestAnalyzerGenerateText:
 # ---------------------------------------------------------------------------
 
 class TestMarketAnalyzerBypassFix:
+    @staticmethod
+    def _pad_review_for_quality_gate(text):
+        """2026-09-18：把测试用短 mock 文本补成「合格复盘」（>=600 字 + >=3 个章节标题），
+        以配合复盘质量门槛；原文本保留在开头，`in result` 类断言不受影响。"""
+        if not isinstance(text, str) or len(text) >= 600:
+            return text
+        para = "本段为测试占位正文，用于满足复盘质量门槛的字数要求。" * 8
+        return (
+            f"### 一、盘面总览\n{text}\n{para}\n\n"
+            f"### 二、指数结构\n{para}\n\n"
+            f"### 三、板块主线\n{para}\n\n"
+        )
+
     def _make_market_analyzer_with_mock_generate_text(self, return_value="复盘报告"):
         """Return a MarketAnalyzer whose embedded Analyzer.generate_text is mocked."""
         from src.core.market_profile import CN_PROFILE
@@ -2621,7 +2634,9 @@ class TestMarketAnalyzerBypassFix:
             analyzer._router = None
             analyzer._litellm_available = True
             analyzer._config_override = cfg
-            analyzer.generate_text = MagicMock(return_value=return_value)
+            analyzer.generate_text = MagicMock(
+                return_value=self._pad_review_for_quality_gate(return_value)
+            )
 
             ma = MarketAnalyzer.__new__(MarketAnalyzer)
             ma.analyzer = analyzer
@@ -3503,3 +3518,124 @@ Sector text.
         assert violations == [], (
             f"market_analyzer.py still accesses private Analyzer attributes: {violations}"
         )
+
+    # ------------------------------------------------------------------
+    # 2026-09-18 复盘质量门槛：拦截"非空但残缺"的 LLM 复盘
+    # 触发背景：线上出现 138 字的复盘（只有 一、三 两节）被当正常报告推送
+    # ------------------------------------------------------------------
+
+    # 线上真实残篇样本：138 字、两节（2026-09-18 cn 运行）
+    _ONLINE_SHORT_REVIEW = (
+        "### 一、盘面总览\n\n今日三大指数集体上涨，深证和创业板明显\n\n"
+        "- **盘面信号**：78/100（强势，可进攻）\n"
+        "- **信号依据**：上涨家数占比 79%，赚钱效应扩散\n\n"
+        "### 三、板块主线\n\n#### 行业板块领涨 Top 5\n"
+        "| 排名 | 行业板块 | 涨跌幅 |\n|---|---|---|\n| 1 | 其他医疗服务 | +6.72% |\n"
+    )
+
+    # 线上正常样本规模：1808 字、7 节（2026-09-15 cn 运行）
+    _ONLINE_NORMAL_REVIEW = "".join(
+        [
+            "### 一、盘面总览\n",
+            "今日两市放量上行，成长风格占优，赚钱效应扩散。" * 4, "\n\n",
+            "### 二、指数结构\n",
+            "主要指数站上短中期均线，量价配合良好。" * 5, "\n\n",
+            "### 三、板块主线\n",
+            "半导体设备、数字芯片设计、集成电路制造领涨。" * 5, "\n\n",
+            "### 四、资金与情绪\n",
+            "北向资金净流入，两融余额回升，涨停家数扩张。" * 5, "\n\n",
+            "### 五、消息催化\n",
+            "关注国内政策落地节奏与外围利率路径变化。" * 5, "\n\n",
+            "### 六、明日交易计划\n",
+            "关注量能延续性与主线加速，维持仓位纪律。" * 5, "\n\n",
+            "### 七、风险提示\n",
+            "外围波动与题材退潮风险仍需留意。" * 5, "\n",
+        ]
+    )
+
+    def test_review_quality_gate_accepts_normal_and_rejects_truncated(self):
+        """门槛本身：正常样本放行，线上残篇/空文本/缺章节被拦。"""
+        from src.market_analyzer import MarketAnalyzer
+
+        assert MarketAnalyzer._review_quality_issue(None) == "empty"
+        assert MarketAnalyzer._review_quality_issue("   ") == "empty"
+        assert MarketAnalyzer._review_quality_issue(self._ONLINE_SHORT_REVIEW).startswith("too_short")
+        assert len(self._ONLINE_SHORT_REVIEW) < 600
+
+        # 字数够长但章节不足 → 同样拦截
+        long_but_two_sections = (
+            "### 一、盘面总览\n" + "今日两市放量上行。" * 60 + "\n### 三、板块主线\n" + "半导体领涨。" * 10
+        )
+        assert len(long_but_two_sections) >= 600
+        assert MarketAnalyzer._review_quality_issue(long_but_two_sections).startswith("missing_sections")
+
+        # 线上正常样本（≥600 字、7 节）必须放行，避免误伤
+        assert len(self._ONLINE_NORMAL_REVIEW) >= 600
+        assert MarketAnalyzer._review_quality_issue(self._ONLINE_NORMAL_REVIEW) is None
+
+        # emoji 前缀标题（线上 09-15 真实样式 ### 📈 一、盘面总览）也要能识别
+        emoji_prefixed = (
+            "### 📈 一、盘面总览\n" + "今日两市放量上行。" * 35
+            + "\n### 📐 二、指数结构\n" + "指数站上均线。" * 35
+            + "\n### 💰 三、资金与情绪\n" + "北向净流入。" * 35
+        )
+        assert MarketAnalyzer._review_quality_issue(emoji_prefixed) is None
+
+        # 英文章节编号（### 1. Market Summary）不能误判为缺章节
+        english_review = (
+            "### 1. Market Summary\n" + "US equities advanced on solid breadth. " * 15
+            + "\n### 2. Index Commentary\n" + "The S&P 500 closed above its 50-day. " * 15
+            + "\n### 3. Sector Highlights\n" + "Semis led with software lagging. " * 15
+        )
+        assert MarketAnalyzer._review_quality_issue(english_review) is None
+
+    def test_truncated_review_is_retried_and_good_attempt_wins(self):
+        """第一次返回残篇 → 重试；第二次正常 → 采用第二次结果（不进降级模板）。"""
+        from src.market_analyzer import MarketIndex, MarketOverview
+
+        ma = self._make_market_analyzer_with_mock_generate_text(return_value="")
+        ma.analyzer.generate_text = MagicMock(
+            side_effect=[self._ONLINE_SHORT_REVIEW, self._ONLINE_NORMAL_REVIEW]
+        )
+        overview = MarketOverview(
+            date="2026-09-18",
+            indices=[MarketIndex(code="000001", name="上证指数", current=3300.0, change_pct=0.5)],
+        )
+        result = ma.generate_market_review(overview, [])
+
+        assert ma.analyzer.generate_text.call_count == 2
+        assert "明日交易计划" in result
+        assert "降级报告" not in result
+
+    def test_truncated_review_twice_falls_back_with_degradation_notice(self):
+        """两次都是残篇 → 降级模板并带显著 ⚠️ 标记（不再静默推送半截报告）。"""
+        from src.market_analyzer import MarketIndex, MarketOverview
+
+        ma = self._make_market_analyzer_with_mock_generate_text(return_value="")
+        ma.analyzer.generate_text = MagicMock(return_value=self._ONLINE_SHORT_REVIEW)
+        overview = MarketOverview(
+            date="2026-09-18",
+            indices=[MarketIndex(code="000001", name="上证指数", current=3300.0, change_pct=0.5)],
+        )
+        with patch("src.market_analyzer.time.sleep"):  # 跳过重试间隔
+            result = ma.generate_market_review(overview, [])
+
+        assert ma.analyzer.generate_text.call_count == 2
+        assert "降级报告" in result
+        # 残篇正文不得混进最终报告
+        assert "深证和创业板明显" not in result
+
+    def test_quality_gate_does_not_retry_good_review(self):
+        """正常复盘只调用一次 LLM（门槛不引入额外开销）。"""
+        from src.market_analyzer import MarketIndex, MarketOverview
+
+        ma = self._make_market_analyzer_with_mock_generate_text(return_value="")
+        ma.analyzer.generate_text = MagicMock(return_value=self._ONLINE_NORMAL_REVIEW)
+        overview = MarketOverview(
+            date="2026-09-18",
+            indices=[MarketIndex(code="000001", name="上证指数", current=3300.0, change_pct=0.5)],
+        )
+        result = ma.generate_market_review(overview, [])
+
+        assert ma.analyzer.generate_text.call_count == 1
+        assert "降级报告" not in result

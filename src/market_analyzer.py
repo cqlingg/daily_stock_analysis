@@ -53,6 +53,25 @@ _CHINESE_SECTION_PATTERNS = {
 }
 
 
+# 2026-09-18 复盘质量门槛
+# 背景：推理模型（如 deepseek-v4-pro）会把 token 预算烧在思考上，非流式返回空后
+# 走 stream 重试，可能只吐出百来字残篇。旧逻辑「非空即成功」，于是 138 字、只有
+# 一/三两节的复盘被当正常推送（用户侧看到的就是「半截」报告）。
+# 现在按「字数 + 章节数」双重校验：不达标按失败处理 → 触发重试 → 仍不达标才走
+# 带 ⚠️ 标记的降级模板。阈值来自历史样本：正常复盘正文 1050~1850 字、≥5 节；
+# 残篇样本 112 / 138 / 319 / 333 字、1~3 节。
+_REVIEW_QUALITY_MIN_CHARS = 600
+_REVIEW_QUALITY_MIN_SECTIONS = 3
+# 章节计数要同时认中文序号（### 二、指数结构，允许中间有 emoji）与阿拉伯序号
+# （### 1. Market Summary / ### 2、指数结构），否则英文报告会被误判为"缺章节"。
+_REVIEW_SECTION_NUMERAL_RE = re.compile(
+    r"^#{2,3}\s*[^\w\n]{0,4}\s*([一二三四五六七])、", re.M
+)
+_REVIEW_SECTION_ARABIC_RE = re.compile(
+    r"^#{2,3}\s*[^\w\n]{0,4}\s*(\d{1,2})\s*[.、]", re.M
+)
+
+
 @dataclass
 class MarketIndex:
     """大盘指数数据"""
@@ -696,6 +715,7 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
         llm_started_at = time.perf_counter()
         review = None
         last_exc: Optional[Exception] = None
+        last_issue: Optional[str] = None
         for attempt in (1, 2):
             try:
                 record_llm_run_started(
@@ -704,11 +724,14 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
                     call_type="market_review",
                 )
                 review = self.analyzer.generate_text(prompt, max_tokens=8192, temperature=0.7)
-                if review:
+                # 2026-09-18：非空但残缺（字数/章节不达标）同样按失败处理，重试或降级
+                last_issue = self._review_quality_issue(review)
+                if last_issue is None:
                     break
+                review = None
                 logger.warning(
-                    "[大盘] %s action=generate_review status=empty attempt=%d/2",
-                    self._log_context(), attempt,
+                    "[大盘] %s action=generate_review status=unusable attempt=%d/2 issue=%s",
+                    self._log_context(), attempt, last_issue,
                 )
             except Exception as exc:
                 last_exc = exc
@@ -728,7 +751,7 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
             call_type="market_review",
             duration_ms=int((time.perf_counter() - llm_started_at) * 1000),
             error_type=None if review else "EmptyResponse",
-            error_message=None if review else "empty market review response",
+            error_message=None if review else f"unusable market review response: {last_issue}",
         )
 
         if review:
@@ -740,9 +763,13 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
             # Inject structured data tables into LLM prose sections
             return self._inject_data_into_review(review, overview, news)
 
+        fallback_reason = (
+            "empty_llm_response" if last_issue in (None, "empty")
+            else f"unusable_llm_response:{last_issue}"
+        )
         logger.warning(
-            "[大盘] %s action=generate_review status=fallback_template reason=empty_llm_response",
-            self._log_context(),
+            "[大盘] %s action=generate_review status=fallback_template reason=%s",
+            self._log_context(), fallback_reason,
         )
         return self._prepend_degradation_notice(
             self._generate_template_review(overview, news)
@@ -755,6 +782,26 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
             return template
         notice = "⚠️ **降级报告**：本次 LLM 生成失败，以下为纯数据模板（非 AI 分析）。\n\n"
         return notice + template
+
+    @staticmethod
+    def _review_quality_issue(review: Optional[str]) -> Optional[str]:
+        """复盘正文质量校验（2026-09-18）。
+
+        返回不合格原因字符串；None 表示合格。
+        拦截两类残篇：① 字数过短（推理模型烧完预算只吐几百字）
+        ② 缺少必要章节（章节数 < _REVIEW_QUALITY_MIN_SECTIONS）
+        """
+        if not review or not review.strip():
+            return "empty"
+        text = review.strip()
+        sections = set(_REVIEW_SECTION_NUMERAL_RE.findall(text)) | set(
+            _REVIEW_SECTION_ARABIC_RE.findall(text)
+        )
+        if len(text) < _REVIEW_QUALITY_MIN_CHARS:
+            return f"too_short:{len(text)}<{_REVIEW_QUALITY_MIN_CHARS}"
+        if len(sections) < _REVIEW_QUALITY_MIN_SECTIONS:
+            return f"missing_sections:{len(sections)}<{_REVIEW_QUALITY_MIN_SECTIONS}"
+        return None
 
     def _get_analyzer_generation_backend_config_error(self) -> Optional[GenerationError]:
         """Return analyzer backend config errors without relying on dynamic mock attributes."""
