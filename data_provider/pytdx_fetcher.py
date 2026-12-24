@@ -15,7 +15,6 @@ PytdxFetcher - 通达信数据源 (Priority 2)
 """
 
 import logging
-import re
 import time
 from contextlib import contextmanager
 from typing import Optional, Generator, List, Tuple
@@ -37,6 +36,7 @@ from .base import (
     is_bse_code,
     normalize_stock_code,
     _is_hk_market,
+    _is_us_market,
 )
 import os
 
@@ -84,15 +84,8 @@ def _parse_hosts_from_env() -> Optional[List[Tuple[str, int]]]:
 
 
 def _is_us_code(stock_code: str) -> bool:
-    """
-    判断代码是否为美股
-    
-    美股代码规则：
-    - 1-5个大写字母，如 'AAPL', 'TSLA'
-    - 可能包含 '.'，如 'BRK.B'
-    """
-    code = stock_code.strip().upper()
-    return bool(re.match(r'^[A-Z]{1,5}(\.[A-Z])?$', code))
+    """Reject US stocks and index aliases through the canonical market helper."""
+    return _is_us_market(stock_code)
 
 
 class PytdxFetcher(BaseFetcher):

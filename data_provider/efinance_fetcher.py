@@ -23,7 +23,6 @@ EfinanceFetcher - 优先数据源 (Priority 0)
 import logging
 import os
 import random
-import re
 import time
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
 from dataclasses import dataclass, field
@@ -63,6 +62,7 @@ from .base import (
     is_kc_cy_stock,
     normalize_stock_code,
     _is_hk_market,
+    _is_us_market,
     _is_etf_code as _is_a_share_etf_code,
 )
 from .realtime_types import (
@@ -179,15 +179,8 @@ def _build_eastmoney_etf_secid(stock_code: str) -> str:
 
 
 def _is_us_code(stock_code: str) -> bool:
-    """
-    判断代码是否为美股
-    
-    美股代码规则：
-    - 1-5个大写字母，如 'AAPL', 'TSLA'
-    - 可能包含 '.'，如 'BRK.B'
-    """
-    code = stock_code.strip().upper()
-    return bool(re.match(r'^[A-Z]{1,5}(\.[A-Z])?$', code))
+    """Reject US stocks and index aliases through the canonical market helper."""
+    return _is_us_market(stock_code)
 
 
 def _ef_call_with_timeout(func, *args, timeout=None, **kwargs):

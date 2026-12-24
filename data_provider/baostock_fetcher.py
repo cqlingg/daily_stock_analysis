@@ -15,7 +15,6 @@ BaostockFetcher - 备用数据源 2 (Priority 3)
 """
 
 import logging
-import re
 from contextlib import contextmanager
 from datetime import datetime
 from typing import Optional, Generator
@@ -36,6 +35,7 @@ from .base import (
     is_bse_code,
     normalize_stock_code,
     _is_hk_market,
+    _is_us_market,
 )
 import os
 
@@ -43,15 +43,8 @@ logger = logging.getLogger(__name__)
 
 
 def _is_us_code(stock_code: str) -> bool:
-    """
-    判断代码是否为美股
-    
-    美股代码规则：
-    - 1-5个大写字母，如 'AAPL', 'TSLA'
-    - 可能包含 '.'，如 'BRK.B'
-    """
-    code = stock_code.strip().upper()
-    return bool(re.match(r'^[A-Z]{1,5}(\.[A-Z])?$', code))
+    """Reject US stocks and index aliases through the canonical market helper."""
+    return _is_us_market(stock_code)
 
 
 class BaostockFetcher(BaseFetcher):
